@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { STRING_ID } from "../core/standard-tuning";
 import { createSineWave } from "../core/testing/synthetic-signals";
 import { ANALYSER_FFT_SIZE, MICROPHONE_CONSTRAINTS } from "./constants";
-import { installFakeAudio } from "./testing/fake-audio";
+import { installFakeAudio, type FakeAudio } from "./testing/fake-audio";
 import { TUNER_ERROR } from "./tuner-error";
 import {
-  createTunerEngine,
+  createTunerEngine as createUntrackedTunerEngine,
   IDLE_SNAPSHOT,
   TUNER_STATUS,
   type TunerEngine,
@@ -22,6 +22,18 @@ const A_STRING_SINE = createSineWave({
   frequencyHz: A_STRING_HZ,
   sampleRate: SAMPLE_RATE,
 });
+
+const createdEngines: TunerEngine[] = [];
+
+// Every engine is stopped after its test. One that is left listening would keep its listener on
+// the jsdom document, which all the tests in this file share.
+function createTunerEngine(): TunerEngine {
+  const engine = createUntrackedTunerEngine();
+
+  createdEngines.push(engine);
+
+  return engine;
+}
 
 function recordStatuses(engine: TunerEngine): TunerStatus[] {
   const statuses: TunerStatus[] = [];
@@ -41,6 +53,45 @@ function settlePromises(): Promise<void> {
   });
 }
 
+// What the browser does when the app goes to the background or the screen locks. The spy is
+// restored after each test, which makes the page visible again.
+function hidePage(): void {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+// Each way the system can take the audio away while listening, on the first session of `audio`.
+const INTERRUPTIONS: { name: string; interrupt: (audio: FakeAudio) => void }[] =
+  [
+    { name: "the page is hidden", interrupt: hidePage },
+    {
+      // iOS, on a phone call, Siri or the app going to the background.
+      name: "the audio context is interrupted",
+      interrupt: (audio) => {
+        audio.contexts[0].changeState("interrupted");
+      },
+    },
+    {
+      name: "the audio context is suspended",
+      interrupt: (audio) => {
+        audio.contexts[0].changeState("suspended");
+      },
+    },
+    {
+      // The microphone was unplugged, or the permission was revoked.
+      name: "the microphone track ends",
+      interrupt: (audio) => {
+        audio.tracks[0].dispatchEvent(new Event("ended"));
+      },
+    },
+    {
+      name: "the microphone track is muted",
+      interrupt: (audio) => {
+        audio.tracks[0].dispatchEvent(new Event("mute"));
+      },
+    },
+  ];
+
 beforeEach(() => {
   vi.useFakeTimers({
     toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"],
@@ -48,8 +99,13 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const engine of createdEngines.splice(0)) {
+    engine.stop();
+  }
+
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("createTunerEngine", () => {
@@ -847,6 +903,171 @@ describe("createTunerEngine", () => {
 
       expect(engine.getSnapshot().status).toBe(TUNER_STATUS.ERROR);
       expect(audio.wakeLockSentinels[0].release).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("interruptions", () => {
+    it.each(INTERRUPTIONS)(
+      "returns to idle and releases everything when $name",
+      async ({ interrupt }) => {
+        const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+        const engine = createTunerEngine();
+
+        audio.setInput(A_STRING_SINE);
+        await engine.start();
+        await settlePromises();
+        vi.advanceTimersByTime(A_FEW_FRAMES_MS);
+
+        const [context] = audio.contexts;
+        const [source] = context.sources;
+        const [analyser] = context.analysers;
+        const framesBeforeInterruption =
+          analyser.getFloatTimeDomainData.mock.calls.length;
+        const statuses = recordStatuses(engine);
+
+        expect(engine.getSnapshot().reading?.string.id).toBe(STRING_ID.A);
+
+        interrupt(audio);
+
+        expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+        expect(statuses).toEqual([TUNER_STATUS.IDLE]);
+        expect(audio.tracks[0].stop).toHaveBeenCalledTimes(1);
+        expect(source.disconnect).toHaveBeenCalledTimes(1);
+        expect(analyser.disconnect).toHaveBeenCalledTimes(1);
+        expect(context.close).toHaveBeenCalledTimes(1);
+        expect(audio.wakeLockSentinels[0].release).toHaveBeenCalledTimes(1);
+
+        vi.advanceTimersByTime(A_FEW_FRAMES_MS);
+
+        expect(analyser.getFloatTimeDomainData).toHaveBeenCalledTimes(
+          framesBeforeInterruption,
+        );
+
+        expect(statuses).toEqual([TUNER_STATUS.IDLE]);
+      },
+    );
+
+    it.each(INTERRUPTIONS)(
+      "can start again after $name",
+      async ({ interrupt }) => {
+        const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+        const engine = createTunerEngine();
+
+        audio.setInput(A_STRING_SINE);
+        await engine.start();
+        interrupt(audio);
+        // The user comes back to the app and taps again.
+        vi.restoreAllMocks();
+        await engine.start();
+        vi.advanceTimersByTime(A_FEW_FRAMES_MS);
+
+        expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+        expect(engine.getSnapshot().reading?.string.id).toBe(STRING_ID.A);
+        expect(audio.contexts).toHaveLength(2);
+        expect(audio.tracks).toHaveLength(2);
+        expect(audio.tracks[1].stop).not.toHaveBeenCalled();
+      },
+    );
+
+    it("ends idle with no stream left open when the page is hidden during the permission prompt (Review Focus)", async () => {
+      const audio = installFakeAudio({ deferMicrophone: true });
+      const engine = createTunerEngine();
+      const start = engine.start();
+
+      hidePage();
+
+      expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+      expect(audio.contexts[0].close).toHaveBeenCalledTimes(1);
+
+      // The user answers the prompt afterwards.
+      audio.resolveMicrophone();
+      await start;
+      await settlePromises();
+
+      expect(audio.tracks).toHaveLength(1);
+      expect(audio.tracks[0].stop).toHaveBeenCalledTimes(1);
+      expect(audio.contexts[0].createMediaStreamSource).not.toHaveBeenCalled();
+      expect(audio.requestWakeLock).not.toHaveBeenCalled();
+      expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+    });
+
+    it("keeps listening when the page becomes visible", async () => {
+      installFakeAudio();
+
+      const engine = createTunerEngine();
+
+      await engine.start();
+      // jsdom reports a visible page.
+      document.dispatchEvent(new Event("visibilitychange"));
+
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+    });
+
+    it("keeps listening when the audio context starts running", async () => {
+      const audio = installFakeAudio({ deferResume: true });
+      const engine = createTunerEngine();
+
+      await engine.start();
+
+      // The microphone answered before the context resumed.
+      expect(audio.contexts[0].state).toBe("suspended");
+
+      audio.resolveResume();
+      await settlePromises();
+
+      expect(audio.contexts[0].state).toBe("running");
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+      expect(audio.tracks[0].stop).not.toHaveBeenCalled();
+    });
+
+    it("publishes nothing for events fired after stop", async () => {
+      const audio = installFakeAudio();
+      const engine = createTunerEngine();
+
+      await engine.start();
+      await settlePromises();
+      engine.stop();
+      // Closing the context announced its new state, like a browser does.
+      await settlePromises();
+
+      const listener = vi.fn();
+      const visibilityState = vi.spyOn(document, "visibilityState", "get");
+
+      engine.subscribe(listener);
+      visibilityState.mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      audio.contexts[0].changeState("interrupted");
+      audio.tracks[0].dispatchEvent(new Event("ended"));
+      audio.tracks[0].dispatchEvent(new Event("mute"));
+
+      expect(listener).not.toHaveBeenCalled();
+      expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+      // The page listener is gone, so nobody even asked whether the page is hidden.
+      expect(visibilityState).not.toHaveBeenCalled();
+      expect(audio.tracks[0].stop).toHaveBeenCalledTimes(1);
+      expect(audio.contexts[0].close).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not stopped by late events from the previous session", async () => {
+      const audio = installFakeAudio();
+      const engine = createTunerEngine();
+
+      await engine.start();
+      engine.stop();
+      await engine.start();
+
+      const [firstContext] = audio.contexts;
+      const [firstTrack, secondTrack] = audio.tracks;
+
+      // The first context announces "closed" only now, and its track has more to say too.
+      await settlePromises();
+      firstContext.changeState("interrupted");
+      firstTrack.dispatchEvent(new Event("ended"));
+      firstTrack.dispatchEvent(new Event("mute"));
+
+      expect(firstContext.state).toBe("interrupted");
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+      expect(secondTrack.stop).not.toHaveBeenCalled();
     });
   });
 

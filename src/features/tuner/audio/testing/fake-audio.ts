@@ -6,7 +6,8 @@ import { vi, type Mock } from "vitest";
 const DEFAULT_SAMPLE_RATE = 48_000;
 const DEFAULT_FFT_SIZE = 2048;
 
-export class FakeMediaStreamTrack {
+// An `EventTarget`, so a test can dispatch `ended` and `mute` on it as a browser would.
+export class FakeMediaStreamTrack extends EventTarget {
   readonly kind = "audio";
   readyState: MediaStreamTrackState = "live";
 
@@ -65,7 +66,7 @@ export class FakeAnalyserNode {
   }
 }
 
-export class FakeAudioContext {
+export class FakeAudioContext extends EventTarget {
   state: AudioContextState = "suspended";
   readonly sampleRate: number;
   readonly destination = {};
@@ -80,11 +81,11 @@ export class FakeAudioContext {
       throw new DOMException("The context is closed", "InvalidStateError");
     }
 
-    this.state = "running";
+    this.changeState("running");
   });
 
   readonly close = vi.fn(async () => {
-    this.state = "closed";
+    this.changeState("closed");
   });
 
   readonly createMediaStreamSource = vi.fn((stream: FakeMediaStream) => {
@@ -111,9 +112,17 @@ export class FakeAudioContext {
     readInput: () => Float32Array,
     waitForResume: () => Promise<void> = () => Promise.resolve(),
   ) {
+    super();
     this.sampleRate = sampleRate;
     this.readInput = readInput;
     this.waitForResume = waitForResume;
+  }
+
+  // Moves to a state and announces it, as a browser does. A test calls it for the changes the
+  // system makes by itself, such as "interrupted" on iOS.
+  changeState(state: AudioContextState): void {
+    this.state = state;
+    this.dispatchEvent(new Event("statechange"));
   }
 }
 
