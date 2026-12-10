@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IN_TUNE_HOLD_MS, PITCH_LOST_MS } from "../core/constants";
 import { STRING_ID } from "../core/standard-tuning";
 import { createSineWave } from "../core/testing/synthetic-signals";
-import { ANALYSER_FFT_SIZE, MICROPHONE_CONSTRAINTS } from "./constants";
+import {
+  ANALYSER_FFT_SIZE,
+  DING_FREQUENCY_HZ,
+  MICROPHONE_CONSTRAINTS,
+} from "./constants";
 import { installFakeAudio, type FakeAudio } from "./testing/fake-audio";
 import { TUNER_ERROR } from "./tuner-error";
 import {
@@ -17,6 +22,10 @@ const A_STRING_HZ = 110;
 const LOW_E_STRING_HZ = 82.41;
 // Long enough for a handful of animation frames.
 const A_FEW_FRAMES_MS = 100;
+// A string that has just been in tune for the hold time, with a few frames to spare.
+const IN_TUNE_AFTER_MS = IN_TUNE_HOLD_MS + A_FEW_FRAMES_MS;
+// Far longer than the hold time, as when a tuned string is left ringing.
+const LONG_SUSTAIN_MS = 3000;
 
 const A_STRING_SINE = createSineWave({
   frequencyHz: A_STRING_HZ,
@@ -903,6 +912,128 @@ describe("createTunerEngine", () => {
 
       expect(engine.getSnapshot().status).toBe(TUNER_STATUS.ERROR);
       expect(audio.wakeLockSentinels[0].release).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("ding", () => {
+    it("plays once when a string stays in tune, and not again while it keeps sounding", async () => {
+      const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+      const engine = createTunerEngine();
+
+      audio.setInput(A_STRING_SINE);
+      await engine.start();
+
+      const [context] = audio.contexts;
+
+      // Not yet: the string has to hold in tune first.
+      vi.advanceTimersByTime(IN_TUNE_HOLD_MS - A_FEW_FRAMES_MS);
+
+      expect(engine.getSnapshot().reading?.isInTune).toBe(false);
+      expect(context.oscillators).toHaveLength(0);
+
+      vi.advanceTimersByTime(A_FEW_FRAMES_MS + A_FEW_FRAMES_MS);
+
+      expect(engine.getSnapshot().reading?.isInTune).toBe(true);
+      expect(context.oscillators).toHaveLength(1);
+      expect(context.oscillators[0].frequency.value).toBe(DING_FREQUENCY_HZ);
+      expect(context.oscillators[0].start).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(LONG_SUSTAIN_MS);
+
+      expect(engine.getSnapshot().reading?.isInTune).toBe(true);
+      expect(context.oscillators).toHaveLength(1);
+    });
+
+    it("stays silent for a string that is out of tune", async () => {
+      const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+      const engine = createTunerEngine();
+
+      // An A string tuned about three quarters of a semitone sharp.
+      audio.setInput(
+        createSineWave({ frequencyHz: 115, sampleRate: SAMPLE_RATE }),
+      );
+      await engine.start();
+      vi.advanceTimersByTime(LONG_SUSTAIN_MS);
+
+      const { reading } = engine.getSnapshot();
+
+      expect(reading?.string.id).toBe(STRING_ID.A);
+      expect(reading?.isInTune).toBe(false);
+      expect(audio.contexts[0].oscillators).toHaveLength(0);
+    });
+
+    it("stays silent for silence", async () => {
+      const audio = installFakeAudio();
+      const engine = createTunerEngine();
+
+      await engine.start();
+      vi.advanceTimersByTime(LONG_SUSTAIN_MS);
+
+      expect(audio.contexts[0].oscillators).toHaveLength(0);
+    });
+
+    it("plays again when the tuned string is plucked again", async () => {
+      const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+      const engine = createTunerEngine();
+
+      audio.setInput(A_STRING_SINE);
+      await engine.start();
+      vi.advanceTimersByTime(IN_TUNE_AFTER_MS);
+
+      const [context] = audio.contexts;
+
+      expect(context.oscillators).toHaveLength(1);
+
+      // The note fades, and the gap is long enough to count as a new pluck.
+      audio.setInput(new Float32Array(ANALYSER_FFT_SIZE));
+      vi.advanceTimersByTime(PITCH_LOST_MS + A_FEW_FRAMES_MS);
+
+      expect(context.oscillators).toHaveLength(1);
+
+      audio.setInput(A_STRING_SINE);
+      vi.advanceTimersByTime(IN_TUNE_AFTER_MS);
+
+      expect(context.oscillators).toHaveLength(2);
+    });
+
+    it("plays on the new context after a restart", async () => {
+      const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+      const engine = createTunerEngine();
+
+      audio.setInput(A_STRING_SINE);
+      await engine.start();
+      vi.advanceTimersByTime(IN_TUNE_AFTER_MS);
+      engine.stop();
+      await engine.start();
+      vi.advanceTimersByTime(IN_TUNE_AFTER_MS);
+
+      expect(audio.contexts).toHaveLength(2);
+      expect(audio.contexts[0].oscillators).toHaveLength(1);
+      expect(audio.contexts[1].oscillators).toHaveLength(1);
+    });
+
+    it("keeps listening and shows the string in tune when the ding cannot play", async () => {
+      const audio = installFakeAudio({ sampleRate: SAMPLE_RATE });
+      const engine = createTunerEngine();
+
+      audio.setInput(A_STRING_SINE);
+      await engine.start();
+
+      const [context] = audio.contexts;
+
+      context.createOscillator.mockImplementation(() => {
+        throw new DOMException("No sound output", "InvalidStateError");
+      });
+      vi.advanceTimersByTime(IN_TUNE_AFTER_MS);
+
+      const { status, error, reading } = engine.getSnapshot();
+
+      expect(context.createOscillator).toHaveBeenCalledTimes(1);
+      expect(status).toBe(TUNER_STATUS.LISTENING);
+      expect(error).toBeNull();
+      expect(reading?.string.id).toBe(STRING_ID.A);
+      expect(reading?.isInTune).toBe(true);
+      expect(audio.tracks[0].stop).not.toHaveBeenCalled();
     });
   });
 
