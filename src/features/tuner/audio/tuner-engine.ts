@@ -48,6 +48,8 @@ export const IDLE_SNAPSHOT: TunerSnapshot = {
 export type TunerEngine = {
   // Must be called from a tap: iOS only unlocks audio and the microphone inside a user gesture.
   start(): Promise<void>;
+  // The engine also stops by itself when the page is hidden or the system takes the audio or the
+  // microphone away. Browsers do not allow listening in the background, so the next tap restarts.
   stop(): void;
   subscribe(listener: () => void): () => void;
   getSnapshot(): TunerSnapshot;
@@ -73,6 +75,8 @@ export function createTunerEngine(): TunerEngine {
   let context: AudioContext | null = null;
   let input: MicrophoneInput | null = null;
   let frameId: number | null = null;
+  // Aborting it removes every listener the session registered for interruptions.
+  let interruptionListeners: AbortController | null = null;
   let wakeLock: WakeLockHandle | null = null;
 
   function publish(nextSnapshot: TunerSnapshot): void {
@@ -93,6 +97,13 @@ export function createTunerEngine(): TunerEngine {
   // Ends the current session and lets go of the microphone and the audio hardware.
   function release(): void {
     session += 1;
+
+    // First, so that nothing released below (closing the context, for one) is heard as an
+    // interruption.
+    if (interruptionListeners !== null) {
+      interruptionListeners.abort();
+      interruptionListeners = null;
+    }
 
     if (wakeLock !== null) {
       wakeLock.release();
@@ -127,6 +138,14 @@ export function createTunerEngine(): TunerEngine {
   function fail(error: unknown): void {
     release();
     publishStatus(TUNER_STATUS.ERROR, toTunerError(error));
+  }
+
+  function stop(): void {
+    release();
+
+    if (snapshot !== IDLE_SNAPSHOT) {
+      publish(IDLE_SNAPSHOT);
+    }
   }
 
   // The lock arrives asynchronously, so it can arrive after the session it was asked for.
@@ -222,6 +241,10 @@ export function createTunerEngine(): TunerEngine {
       session += 1;
 
       const startSession = session;
+      const sessionListeners = new AbortController();
+      const { signal } = sessionListeners;
+
+      interruptionListeners = sessionListeners;
 
       // A failure that arrives after `stop()` has nothing left to release or report.
       const failThisSession = (error: unknown): void => {
@@ -239,6 +262,18 @@ export function createTunerEngine(): TunerEngine {
         // A context that cannot resume hears nothing, so the tuner must not sit in "listening".
         // Not awaited: `getUserMedia` has to be called in this same tap.
         startingContext.resume().catch(failThisSession);
+
+        // Capture stops when the page goes to the background or the screen locks. This is watched
+        // from the start, because the page can be hidden while the permission prompt is open.
+        document.addEventListener(
+          "visibilitychange",
+          () => {
+            if (document.visibilityState === "hidden") {
+              stop();
+            }
+          },
+          { signal },
+        );
         publishStatus(TUNER_STATUS.REQUESTING_PERMISSION);
 
         const stream = await requestMicrophone();
@@ -264,6 +299,22 @@ export function createTunerEngine(): TunerEngine {
         const [track] = stream.getAudioTracks();
         const microphoneSettings = track.getSettings();
 
+        // From here on the system can take the audio away without an error: a phone call or Siri
+        // interrupts the context on iOS, another app mutes the microphone, or it is unplugged.
+        // The analyser would then read silence forever, so the engine goes back to idle instead.
+        startingContext.addEventListener(
+          "statechange",
+          () => {
+            // The context also announces that it started running, which is not an interruption.
+            if (startingContext.state !== "running") {
+              stop();
+            }
+          },
+          { signal },
+        );
+        track.addEventListener("ended", stop, { signal });
+        track.addEventListener("mute", stop, { signal });
+
         // The loop and the wake lock are booked before subscribers hear of it, so one that
         // answers with `stop()` cancels them.
         listen(startingContext, analyser, microphoneSettings);
@@ -274,13 +325,7 @@ export function createTunerEngine(): TunerEngine {
       }
     },
 
-    stop() {
-      release();
-
-      if (snapshot !== IDLE_SNAPSHOT) {
-        publish(IDLE_SNAPSHOT);
-      }
-    },
+    stop,
 
     subscribe(listener) {
       listeners.add(listener);
