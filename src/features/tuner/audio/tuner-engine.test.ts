@@ -33,6 +33,14 @@ function recordStatuses(engine: TunerEngine): TunerStatus[] {
   return statuses;
 }
 
+// Lets pending promises run, such as the wake lock request that listening starts and does not
+// wait for. `setTimeout` is real here: only the animation frames are faked.
+function settlePromises(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve);
+  });
+}
+
 beforeEach(() => {
   vi.useFakeTimers({
     toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"],
@@ -717,6 +725,128 @@ describe("createTunerEngine", () => {
 
       expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
       expect(analyser.getFloatTimeDomainData).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("wake lock", () => {
+    it("keeps the screen awake from listening until stop", async () => {
+      const audio = installFakeAudio({ deferMicrophone: true });
+      const engine = createTunerEngine();
+      const start = engine.start();
+
+      // Not while the permission prompt is open.
+      expect(audio.requestWakeLock).not.toHaveBeenCalled();
+
+      audio.resolveMicrophone();
+      await start;
+      await settlePromises();
+
+      const [sentinel] = audio.wakeLockSentinels;
+
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+      expect(audio.requestWakeLock).toHaveBeenCalledTimes(1);
+      expect(audio.requestWakeLock).toHaveBeenCalledWith("screen");
+      expect(sentinel.released).toBe(false);
+
+      engine.stop();
+
+      expect(sentinel.release).toHaveBeenCalledTimes(1);
+      expect(sentinel.released).toBe(true);
+    });
+
+    it("listens without navigator.wakeLock", async () => {
+      const audio = installFakeAudio({
+        sampleRate: SAMPLE_RATE,
+        hasWakeLock: false,
+      });
+      const engine = createTunerEngine();
+
+      audio.setInput(A_STRING_SINE);
+      await engine.start();
+      await settlePromises();
+      vi.advanceTimersByTime(A_FEW_FRAMES_MS);
+
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+      expect(engine.getSnapshot().reading?.string.id).toBe(STRING_ID.A);
+      expect(audio.requestWakeLock).not.toHaveBeenCalled();
+
+      engine.stop();
+
+      expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+    });
+
+    it("listens when the wake lock is refused", async () => {
+      const audio = installFakeAudio({
+        sampleRate: SAMPLE_RATE,
+        wakeLockError: new DOMException("Battery saver", "NotAllowedError"),
+      });
+      const engine = createTunerEngine();
+
+      audio.setInput(A_STRING_SINE);
+      await engine.start();
+      await settlePromises();
+      vi.advanceTimersByTime(A_FEW_FRAMES_MS);
+
+      expect(audio.requestWakeLock).toHaveBeenCalledTimes(1);
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.LISTENING);
+      expect(engine.getSnapshot().reading?.string.id).toBe(STRING_ID.A);
+
+      engine.stop();
+
+      expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+    });
+
+    it("releases a wake lock that arrives after stop", async () => {
+      const audio = installFakeAudio({ deferWakeLock: true });
+      const engine = createTunerEngine();
+
+      await engine.start();
+      engine.stop();
+      audio.resolveWakeLock();
+      await settlePromises();
+
+      expect(audio.wakeLockSentinels).toHaveLength(1);
+      expect(audio.wakeLockSentinels[0].release).toHaveBeenCalledTimes(1);
+      expect(engine.getSnapshot()).toBe(IDLE_SNAPSHOT);
+    });
+
+    it("keeps only the newest wake lock when restarted before the first one arrives", async () => {
+      const audio = installFakeAudio({ deferWakeLock: true });
+      const engine = createTunerEngine();
+
+      await engine.start();
+      engine.stop();
+      await engine.start();
+      audio.resolveWakeLock();
+      await settlePromises();
+
+      const [firstSentinel, secondSentinel] = audio.wakeLockSentinels;
+
+      expect(audio.wakeLockSentinels).toHaveLength(2);
+      expect(firstSentinel.release).toHaveBeenCalledTimes(1);
+      expect(secondSentinel.release).not.toHaveBeenCalled();
+
+      engine.stop();
+
+      expect(secondSentinel.release).toHaveBeenCalledTimes(1);
+    });
+
+    it("releases the wake lock when listening fails", async () => {
+      const audio = installFakeAudio();
+      const engine = createTunerEngine();
+
+      await engine.start();
+      await settlePromises();
+
+      audio.contexts[0].analysers[0].getFloatTimeDomainData.mockImplementation(
+        () => {
+          throw new Error("The analyser failed");
+        },
+      );
+      vi.advanceTimersToNextFrame();
+
+      expect(engine.getSnapshot().status).toBe(TUNER_STATUS.ERROR);
+      expect(audio.wakeLockSentinels[0].release).toHaveBeenCalledTimes(1);
     });
   });
 

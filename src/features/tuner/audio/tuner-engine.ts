@@ -8,6 +8,7 @@ import {
 import { ANALYSER_FFT_SIZE } from "./constants";
 import { isAudioSupported, requestMicrophone } from "./microphone";
 import { TUNER_ERROR, toTunerError, type TunerError } from "./tuner-error";
+import { acquireWakeLock, type WakeLockHandle } from "./wake-lock";
 
 export const TUNER_STATUS = {
   IDLE: "idle",
@@ -72,6 +73,7 @@ export function createTunerEngine(): TunerEngine {
   let context: AudioContext | null = null;
   let input: MicrophoneInput | null = null;
   let frameId: number | null = null;
+  let wakeLock: WakeLockHandle | null = null;
 
   function publish(nextSnapshot: TunerSnapshot): void {
     snapshot = nextSnapshot;
@@ -91,6 +93,11 @@ export function createTunerEngine(): TunerEngine {
   // Ends the current session and lets go of the microphone and the audio hardware.
   function release(): void {
     session += 1;
+
+    if (wakeLock !== null) {
+      wakeLock.release();
+      wakeLock = null;
+    }
 
     if (frameId !== null) {
       cancelAnimationFrame(frameId);
@@ -120,6 +127,17 @@ export function createTunerEngine(): TunerEngine {
   function fail(error: unknown): void {
     release();
     publishStatus(TUNER_STATUS.ERROR, toTunerError(error));
+  }
+
+  // The lock arrives asynchronously, so it can arrive after the session it was asked for.
+  function keepScreenAwake(listeningSession: number): void {
+    void acquireWakeLock().then((handle) => {
+      if (listeningSession === session) {
+        wakeLock = handle;
+      } else {
+        handle.release();
+      }
+    });
   }
 
   // Reads the latest samples, moves the tuning state forward, and returns what was measured.
@@ -246,9 +264,10 @@ export function createTunerEngine(): TunerEngine {
         const [track] = stream.getAudioTracks();
         const microphoneSettings = track.getSettings();
 
-        // The loop is booked before subscribers hear of it, so one that answers with `stop()`
-        // cancels it.
+        // The loop and the wake lock are booked before subscribers hear of it, so one that
+        // answers with `stop()` cancels them.
         listen(startingContext, analyser, microphoneSettings);
+        keepScreenAwake(startSession);
         publishStatus(TUNER_STATUS.LISTENING);
       } catch (error) {
         failThisSession(error);
