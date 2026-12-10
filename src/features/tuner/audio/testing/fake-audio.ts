@@ -66,12 +66,45 @@ export class FakeAnalyserNode {
   }
 }
 
+// Records what was scheduled on it. Nothing is played, so a test asserts the calls.
+export class FakeAudioParam {
+  value: number;
+  readonly setValueAtTime = vi.fn();
+  readonly linearRampToValueAtTime = vi.fn();
+  readonly exponentialRampToValueAtTime = vi.fn();
+
+  constructor(defaultValue: number) {
+    this.value = defaultValue;
+  }
+}
+
+export class FakeOscillatorNode {
+  // The defaults of a real oscillator.
+  type: OscillatorType = "sine";
+  readonly frequency = new FakeAudioParam(440);
+  readonly connect = vi.fn();
+  readonly disconnect = vi.fn();
+  readonly start = vi.fn();
+  readonly stop = vi.fn();
+}
+
+export class FakeGainNode {
+  readonly gain = new FakeAudioParam(1);
+  readonly connect = vi.fn();
+  readonly disconnect = vi.fn();
+}
+
 export class FakeAudioContext extends EventTarget {
   state: AudioContextState = "suspended";
+  // The context's own clock, in seconds. A test sets it to choose when a sound is scheduled.
+  currentTime = 0;
   readonly sampleRate: number;
   readonly destination = {};
   readonly sources: FakeMediaStreamSourceNode[] = [];
   readonly analysers: FakeAnalyserNode[] = [];
+  // One oscillator and one gain node for every sound the code under test played, in order.
+  readonly oscillators: FakeOscillatorNode[] = [];
+  readonly gains: FakeGainNode[] = [];
 
   readonly resume = vi.fn(async () => {
     await this.waitForResume();
@@ -102,6 +135,22 @@ export class FakeAudioContext extends EventTarget {
     this.analysers.push(analyser);
 
     return analyser;
+  });
+
+  readonly createOscillator = vi.fn(() => {
+    const oscillator = new FakeOscillatorNode();
+
+    this.oscillators.push(oscillator);
+
+    return oscillator;
+  });
+
+  readonly createGain = vi.fn(() => {
+    const gain = new FakeGainNode();
+
+    this.gains.push(gain);
+
+    return gain;
   });
 
   private readonly readInput: () => Float32Array;

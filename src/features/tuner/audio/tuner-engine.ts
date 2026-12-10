@@ -7,6 +7,7 @@ import {
 } from "../core/tuning-state";
 import { ANALYSER_FFT_SIZE } from "./constants";
 import { isAudioSupported, requestMicrophone } from "./microphone";
+import { playDing } from "./play-ding";
 import { TUNER_ERROR, toTunerError, type TunerError } from "./tuner-error";
 import { acquireWakeLock, type WakeLockHandle } from "./wake-lock";
 
@@ -159,6 +160,17 @@ export function createTunerEngine(): TunerEngine {
     });
   }
 
+  // The ding is a bonus on top of the green screen, which is the signal that counts. Sound output
+  // is unreliable on iOS while the microphone is open, so a ding that cannot play is skipped and
+  // the tuner keeps listening.
+  function confirmInTune(listeningContext: AudioContext): void {
+    try {
+      playDing(listeningContext);
+    } catch {
+      // Nothing to report: the screen already shows the string in tune.
+    }
+  }
+
   // Reads the latest samples, moves the tuning state forward, and returns what was measured.
   function analyzeFrame(
     analyser: AnalyserNode,
@@ -203,6 +215,10 @@ export function createTunerEngine(): TunerEngine {
         fail(error);
 
         return;
+      }
+
+      if (tuningState.shouldPlayDing) {
+        confirmInTune(listeningContext);
       }
 
       publish({
