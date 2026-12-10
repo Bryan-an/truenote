@@ -1,4 +1,5 @@
-// Test-only stand-ins for the microphone and Web Audio, which jsdom does not implement.
+// Test-only stand-ins for the microphone, Web Audio and the screen wake lock, which jsdom does not
+// implement.
 
 import { vi, type Mock } from "vitest";
 
@@ -116,6 +117,15 @@ export class FakeAudioContext {
   }
 }
 
+export class FakeWakeLockSentinel {
+  readonly type = "screen";
+  released = false;
+
+  readonly release = vi.fn(async () => {
+    this.released = true;
+  });
+}
+
 export type FakeAudio = {
   getUserMedia: Mock<() => Promise<FakeMediaStream>>;
   // Every context the code under test created, in order.
@@ -129,6 +139,12 @@ export type FakeAudio = {
   resolveMicrophone(): void;
   // With `deferResume`, settles every `resume()` that is still waiting.
   resolveResume(): void;
+  // `navigator.wakeLock.request`. It exists even with `hasWakeLock: false`, to assert no call.
+  requestWakeLock: Mock<(type: WakeLockType) => Promise<FakeWakeLockSentinel>>;
+  // Every wake lock the browser granted, in order.
+  wakeLockSentinels: FakeWakeLockSentinel[];
+  // With `deferWakeLock`, answers every wake lock request that is still waiting.
+  resolveWakeLock(): void;
 };
 
 export type FakeAudioOptions = {
@@ -141,6 +157,12 @@ export type FakeAudioOptions = {
   resumeError?: unknown;
   // Leaves each `resume()` pending until `resolveResume()`.
   deferResume?: boolean;
+  // `false` removes `navigator.wakeLock`, as in a browser without the Screen Wake Lock API.
+  hasWakeLock?: boolean;
+  // Makes every wake lock request fail with this value.
+  wakeLockError?: unknown;
+  // Leaves each wake lock request pending until `resolveWakeLock()`.
+  deferWakeLock?: boolean;
 };
 
 // Replaces `navigator` and `AudioContext` through `vi.stubGlobal`. The test file restores them
@@ -151,11 +173,16 @@ export function installFakeAudio({
   deferMicrophone = false,
   resumeError,
   deferResume = false,
+  hasWakeLock = true,
+  wakeLockError,
+  deferWakeLock = false,
 }: FakeAudioOptions = {}): FakeAudio {
   const contexts: FakeAudioContext[] = [];
   const tracks: FakeMediaStreamTrack[] = [];
+  const wakeLockSentinels: FakeWakeLockSentinel[] = [];
   const pendingRequests: (() => void)[] = [];
   const pendingResumes: (() => void)[] = [];
+  const pendingWakeLocks: (() => void)[] = [];
   const hasMicrophoneError = microphoneError !== undefined;
   let input: Float32Array = new Float32Array(DEFAULT_FFT_SIZE);
 
@@ -214,13 +241,42 @@ export function installFakeAudio({
       }),
   );
 
-  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+  const requestWakeLock = vi.fn(
+    (_type: WakeLockType) =>
+      new Promise<FakeWakeLockSentinel>((resolve, reject) => {
+        const answer = (): void => {
+          if (wakeLockError !== undefined) {
+            reject(wakeLockError);
+
+            return;
+          }
+
+          const sentinel = new FakeWakeLockSentinel();
+
+          wakeLockSentinels.push(sentinel);
+          resolve(sentinel);
+        };
+
+        if (deferWakeLock) {
+          pendingWakeLocks.push(answer);
+        } else {
+          answer();
+        }
+      }),
+  );
+
+  vi.stubGlobal("navigator", {
+    mediaDevices: { getUserMedia },
+    ...(hasWakeLock ? { wakeLock: { request: requestWakeLock } } : {}),
+  });
   vi.stubGlobal("AudioContext", InstalledAudioContext);
 
   return {
     getUserMedia,
     contexts,
     tracks,
+    requestWakeLock,
+    wakeLockSentinels,
 
     setInput(samples) {
       input = samples;
@@ -235,6 +291,12 @@ export function installFakeAudio({
     resolveResume() {
       for (const settle of pendingResumes.splice(0)) {
         settle();
+      }
+    },
+
+    resolveWakeLock() {
+      for (const answer of pendingWakeLocks.splice(0)) {
+        answer();
       }
     },
   };
